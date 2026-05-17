@@ -22,7 +22,7 @@ All resources enforce **HTTPS only** and **TLS 1.2+**.
 
 ## Prerequisites
 
-1. **Azure subscription** -- **Owner** on a resource group for the one-click deploy (it creates a role assignment). **Contributor** alone works for the [Manual Setup](#manual-setup-alternative) path.
+1. **Azure subscription** -- For ARM one-click deployment, you need either **Owner** on the resource group, or the combination of **Contributor + User Access Administrator** (the template creates infrastructure, role assignments, and runs a deployment script). **Contributor** alone works for the [Manual Setup](#manual-setup-alternative) path.
 2. **Keeper Enterprise** account (or Keeper Business) with Secrets Manager enabled.
 3. **Keeper Secrets Manager Application** created in the Keeper Admin Console with at least one shared folder.
 4. **One-Time Access Token** generated for the KSM application -- this is the Base64-encoded config string the deployment needs.
@@ -54,7 +54,7 @@ Click the **Deploy to Azure** button at the top of this page, then fill in:
 
 Click **Review + create** and wait ~5-7 minutes. The template provisions all resources and deploys the middleware code automatically -- no `func publish` step needed.
 
-> Requires **Owner** on the resource group. With Contributor only, use the [Manual Setup](#manual-setup-alternative) path.
+> Requires either **Owner** on the resource group, or **Contributor + User Access Administrator** for ARM deployment (infrastructure + role assignment + deployment script). With Contributor only, use the [Manual Setup](#manual-setup-alternative) path.
 
 ### 3. Get the Function Host Key
 
