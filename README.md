@@ -14,7 +14,7 @@ An Azure Function App that acts as middleware between **Azure Logic Apps / Power
 | **Azure Key Vault** | Stores your KSM config token as a secret (`KSM-CONFIG`) |
 | **Storage Account** | Required by the Azure Functions runtime |
 
-Plus supporting resources: an App Service Plan, a Key Vault access policy for the Function App's managed identity, and a temporary User-Assigned Managed Identity + Role Assignment + Deployment Script that pushes the middleware code into the Function App during provisioning (auto-cleaned on success).
+Plus supporting resources: an App Service Plan, a Key Vault access policy for the Function App's managed identity, a User-Assigned Managed Identity + Contributor Role Assignment (used by the deployment script), and a Deployment Script that pushes the middleware code into the Function App during provisioning. The Deployment Script resource is auto-cleaned on success; the User-Assigned Managed Identity and its role assignment persist after deployment and can be safely deleted manually once provisioning completes.
 
 All resources enforce **HTTPS only** and **TLS 1.2+**.
 
@@ -75,6 +75,69 @@ The **Keeper Secrets Manager** connector is published as a certified connector i
 4. Click **Create**.
 
 You can now use **List Secrets**, **Get Secret**, **Create Secret**, **Update Secret**, and **List Folders** in any workflow.
+
+---
+
+## Sample Workflow Templates
+
+Three ready-to-deploy Consumption Logic Apps live under [`workflowTemplates/`](workflowTemplates) so you can validate the connector end-to-end without building a workflow by hand:
+
+- **`get-secret`** -- HTTP-triggered. POST `{ "uid": "<secret-uid>" }` to its callback URL and the response body is the full secret JSON.
+- **`create-secret`** -- HTTP-triggered. POST a secret payload (`folder_uid`, `title`, `login`, `password`, `url`, `notes`) and the response body is the newly created secret JSON (including its UID).
+- **`update-secret`** -- Recurrence-triggered. Stamps `Updated at <utcNow()>` into the `notes` field of a single secret on a schedule -- a tiny smoke test for the connector + middleware.
+
+Each template creates **only the Logic App** and binds it to an existing Keeper API connection -- so the order of operations is:
+
+1. Create the API connection once (Step 1 below).
+2. Deploy any of the workflow templates, passing that connection's name (Step 2).
+
+> Deploying these workflow templates requires only **Contributor** on the resource group (no role assignments are created, unlike the infrastructure template).
+
+> **Sample-only notice**: The HTTP-triggered workflows (`get-secret`, `create-secret`) rely on the Logic Apps callback URL as their sole authentication mechanism. For production use, add additional access controls such as Azure API Management, IP restrictions, or Entra ID authentication on the HTTP trigger.
+
+### Step 1 -- Create the Keeper API connection (one time per resource group)
+
+This step is what [Step 4 of the Quick Start](#4-create-the-connector-connection) walks through. The short version:
+
+1. Azure portal > **API Connections** > **+ Add**.
+2. Search for **"Keeper Secrets Manager"** (certified connector) and pick it.
+3. Fill the form fields -- typically the Function App hostname (e.g. `keeper-middleware-acme.azurewebsites.net`) and the Function App's default host key.
+4. Give the connection a memorable name (e.g. `keeper-conn`) and click **Create**.
+5. Confirm Status is **Connected** in the API Connections list.
+
+You'll reuse this single connection for all three workflows below.
+
+### Step 2 -- Deploy a workflow
+
+Click any of the buttons below (or use the equivalent CLI line):
+
+| Workflow | Deploy |
+|---|---|
+| Get secret (HTTP) | [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FKeeper-Security%2Fazure-logic-apps%2Fmain%2FworkflowTemplates%2Fget-secret%2Fazuredeploy.json) |
+| Create secret (HTTP) | [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FKeeper-Security%2Fazure-logic-apps%2Fmain%2FworkflowTemplates%2Fcreate-secret%2Fazuredeploy.json) |
+| Update secret (recurrence) | [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FKeeper-Security%2Fazure-logic-apps%2Fmain%2FworkflowTemplates%2Fupdate-secret%2Fazuredeploy.json) |
+
+Or from a terminal, using the sibling parameters file (one per workflow):
+
+```bash
+az deployment group create \
+  --resource-group <your-rg> \
+  --template-file workflowTemplates/get-secret/azuredeploy.json \
+  --parameters @workflowTemplates/get-secret/azuredeploy.parameters.json
+```
+
+### Required inputs
+
+Edit the placeholders in each workflow's `azuredeploy.parameters.json` before deploying:
+
+- **`connectionName`** -- the exact name of the connection you created in Step 1 (it must already exist in the same resource group you're deploying the Logic App into).
+- **`secretUid`** -- *(update-secret only)* UID of the Keeper secret the recurrence run will stamp.
+
+That's all the templates need. `logicAppName` and `location` fall back to defaults (`la-keeper-<workflow>-sample` and the resource group's location); add them to the parameters file only if you want to override.
+
+### Reusing one connection across workflows
+
+The same connection works for all three workflows. Pass the same `connectionName` value to each deploy and they all bind to the same `Microsoft.Web/connections` resource -- one set of credentials, three workflows.
 
 ---
 
@@ -262,7 +325,7 @@ Content-Type: application/json
 }
 ```
 
-Supports updating: `title`, `login`, `password`, `url`, `notes`, `oneTimeCode`, and `custom` fields.
+Supports updating: `title`, `login`, `password`, `url`, and `notes` fields.
 
 ### List Folders
 
