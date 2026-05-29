@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from http import HTTPStatus
 from typing import Any, Callable
 
@@ -29,36 +29,29 @@ app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 JsonBody = dict[str, Any]
 
-MAX_TITLE_LENGTH = 1000
-MAX_STRING_FIELD_LENGTH = 10000
+# Per-field max lengths for editable secret fields.
+_FIELD_MAX_LENGTH: dict[str, int] = {
+    "title": 100,
+    "login": 100,
+    "password": 100,
+    "url": 500,
+    "notes": 500,
+}
 
-# Best-effort in-memory rate limiting.
-# NOTE: This is per Function worker process. It resets on cold start and does not
-# enforce a strict global quota under scale-out.
-RATE_LIMIT_REQUESTS = 60
-RATE_LIMIT_WINDOW_SECONDS = 60
+# Keeper API throttle: 200 req/10s per Device ID (docs.keeper.io/troubleshooting).
+# Pacing at 180/10s gives 10% buffer before Keeper returns 503.
+RATE_LIMIT_REQUESTS = 180
+RATE_LIMIT_WINDOW_SECONDS = 10
 
-# Fields validated on POST /secrets; keep in sync with CreateSecretRequest in the swagger.
-_CREATE_STRING_FIELDS: tuple[str, ...] = (
-    "title", "login", "password", "url", "notes",
-)
-# Fields accepted by PUT /secrets/{uid}; keep in sync with UpdateSecretRequest in the swagger.
-_UPDATE_STRING_FIELDS: tuple[str, ...] = (
-    "title", "login", "password", "url", "notes",
-)
+# Editable string fields shared by create and update.
+_SECRET_STRING_FIELDS: tuple[str, ...] = ("title", "login", "password", "url", "notes")
 
 _rate_limit_lock = threading.Lock()
 _rate_limit_buckets: dict[str, deque[float]] = {}
 
 
 def _get_functions_key(req: func.HttpRequest) -> str:
-    # Azure Functions uses header `x-functions-key`. Headers may be passed with
-    # different casing by clients.
-    return (
-        req.headers.get("x-functions-key")
-        or req.headers.get("X-Functions-Key")
-        or ""
-    )
+    return req.headers.get("x-functions-key", "")
 
 
 def _rate_limit_check(req: func.HttpRequest) -> func.HttpResponse | None:
@@ -96,53 +89,38 @@ def _rate_limit_check(req: func.HttpRequest) -> func.HttpResponse | None:
         return None
 
 
-@functools.lru_cache(maxsize=1)
-def _resolve_ksm_config() -> str:
-    """Resolve the Base64-encoded KSM config from Azure Key Vault reference."""
-    config = (os.environ.get("KSM_CONFIG") or "").strip()
-    if not config:
-        raise ValueError(
-            "KSM_CONFIG environment variable is not set. "
-            "Ensure the Key Vault reference is configured in Azure App Settings."
-        )
-    logger.info("KSM config resolved successfully.")
-    return config
+_KSM_CACHE_TTL = 600  # 10 min; bounds staleness after Key Vault rotation
+_ksm_client_cache: tuple[float, SecretsManager] | None = None
+_ksm_client_lock = threading.Lock()
 
 
-@functools.lru_cache(maxsize=1)
 def get_ksm_client() -> SecretsManager:
-    """Return a cached Keeper SDK client for the lifetime of the Function worker.
+    """Return a cached KSM client; refreshes every 10 min for config rotation."""
+    global _ksm_client_cache
+    now = time.monotonic()
+    with _ksm_client_lock:
+        if _ksm_client_cache and (now - _ksm_client_cache[0]) < _KSM_CACHE_TTL:
+            return _ksm_client_cache[1]
+        config = (os.environ.get("KSM_CONFIG") or "").strip()
+        if not config:
+            raise ValueError(
+                "KSM_CONFIG environment variable is not set. "
+                "Ensure the Key Vault reference is configured in Azure App Settings."
+            )
+        client = SecretsManager(config=InMemoryKeyValueStorage(config))
+        _ksm_client_cache = (now, client)
+        return client
 
-    Azure Functions recycles the worker (and therefore this cache) on cold start
-    or when App Settings change, so config rotation is handled automatically
-    without manual cache invalidation.
-    """
-    config = _resolve_ksm_config()
-    storage = InMemoryKeyValueStorage(config)
-    return SecretsManager(config=storage)
 
-
-def _folders_as_dicts(
-    client: SecretsManager, include_record_counts: bool = False
-) -> list[dict[str, Any]]:
-    """Return folder list as dicts with optional record counts."""
+def _folders_as_dicts(client: SecretsManager) -> list[dict[str, Any]]:
+    """Return folder list as dicts."""
     folders = client.get_folders()
-    counts_by_folder: Counter = Counter()
-    if include_record_counts:
-        for r in client.get_secrets():
-            fid = getattr(r, "folder_uid", None) or ""
-            if fid:
-                counts_by_folder[fid] += 1
-
     results: list[dict[str, Any]] = []
     for f in folders:
         uid = getattr(f, "folder_uid", None) or getattr(f, "uid", "")
         name = getattr(f, "name", "")
         parent_uid = getattr(f, "parent_uid", "")
-        row: dict[str, Any] = {"uid": uid, "name": name, "parent_uid": parent_uid}
-        if include_record_counts:
-            row["total_records"] = counts_by_folder.get(uid, 0)
-        results.append(row)
+        results.append({"uid": uid, "name": name, "parent_uid": parent_uid})
     return results
 
 
@@ -267,7 +245,7 @@ def _validate_string_fields(fields: JsonBody) -> func.HttpResponse | None:
             return _error_response(
                 f"{name} must be a string", HTTPStatus.BAD_REQUEST
             )
-        limit = MAX_TITLE_LENGTH if name == "title" else MAX_STRING_FIELD_LENGTH
+        limit = _FIELD_MAX_LENGTH.get(name, 500)
         if len(value) > limit:
             return _error_response(
                 f"{name} exceeds {limit} characters", HTTPStatus.BAD_REQUEST
@@ -278,10 +256,10 @@ def _validate_string_fields(fields: JsonBody) -> func.HttpResponse | None:
 def _endpoint(route_name: str, failure_message: str) -> Callable:
     """Combined decorator: enforces rate limit, then catches KSM errors.
 
-    `ValueError` is reserved for KSM configuration problems surfaced by
-    `_resolve_ksm_config`; everything else is treated as an unexpected backend
-    failure and returns a generic 500 so secret values are never echoed back to
-    the caller.
+    `ValueError` is reserved for KSM configuration problems (e.g. missing
+    KSM_CONFIG); everything else is treated as an unexpected backend failure
+    and returns a generic 500 so secret values are never echoed back to the
+    caller.
     """
     def decorator(
         fn: Callable[..., func.HttpResponse],
@@ -352,7 +330,7 @@ def get_secret(req: func.HttpRequest) -> func.HttpResponse:
 def list_folders(req: func.HttpRequest) -> func.HttpResponse:
     logger.info("Fetching all folders.")
     client = get_ksm_client()
-    results = _folders_as_dicts(client, include_record_counts=True)
+    results = _folders_as_dicts(client)
     logger.info("Retrieved %d folder(s).", len(results))
     return _json_response(results)
 
@@ -383,7 +361,7 @@ def create_secret(req: func.HttpRequest) -> func.HttpResponse:
         return err
 
     field_err = _validate_string_fields({
-        name: body[name] for name in _CREATE_STRING_FIELDS if name in body
+        name: body[name] for name in _SECRET_STRING_FIELDS if name in body
     })
     if field_err:
         return field_err
@@ -432,15 +410,15 @@ def update_secret(req: func.HttpRequest) -> func.HttpResponse:
     body, err = _parse_json_body(req)
     if err:
         return err
-    if not body:
+    known = {k: body[k] for k in _SECRET_STRING_FIELDS if k in body}
+    if not known:
         return _error_response(
-            "Request body must include at least one field to update",
+            "Request body must include at least one of: "
+            + ", ".join(_SECRET_STRING_FIELDS),
             HTTPStatus.BAD_REQUEST,
         )
 
-    field_err = _validate_string_fields({
-        name: body[name] for name in _UPDATE_STRING_FIELDS if name in body
-    })
+    field_err = _validate_string_fields(known)
     if field_err:
         return field_err
 

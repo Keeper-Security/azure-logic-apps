@@ -242,7 +242,7 @@ All endpoints require the `x-functions-key` header for authentication. The custo
 
 ### Rate Limiting
 
-Best-effort rate limiting is enforced per `x-functions-key` (in-memory per worker, resets on cold start). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
+Best-effort rate limiting is enforced per `x-functions-key`: **180 requests per 10-second window** per worker (in-memory, resets on cold start). This sits below Keeper's upstream API throttle of 200 req/10s per Device ID ([docs](https://docs.keeper.io/keeperpam/secrets-manager/troubleshooting)). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
 
 ### Health Check
 
@@ -340,8 +340,7 @@ Returns all shared folders accessible to the KSM application:
   {
     "uid": "xxxxxxxxxxxx",
     "name": "Production Credentials",
-    "parent_uid": "",
-    "total_records": 5
+    "parent_uid": ""
   }
 ]
 ```
@@ -442,7 +441,7 @@ No. Keeper Secrets Manager is an add-on feature available exclusively with Keepe
 2. Navigate to **Secrets Manager** and select your application.
 3. Generate a new one-time access token.
 4. In the Azure portal, go to your Key Vault and update the **KSM-CONFIG** secret with the new Base64-encoded value. The Function App reads `KSM_CONFIG` via a Key Vault reference (`@Microsoft.KeyVault(SecretUri=https://<your-keyvault>.vault.azure.net/secrets/KSM-CONFIG/)`), so updating the Key Vault secret is all that's needed.
-5. Restart the Function App to apply the change.
+5. The Function App refreshes its KSM client every ~10 minutes, so the new token takes effect automatically. For immediate effect, restart the Function App from the portal.
 
 ### Can multiple Logic Apps or Power Automate flows share the same connection?
 
