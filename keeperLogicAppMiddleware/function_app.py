@@ -8,288 +8,56 @@ traceback comes from the Keeper SDK or Azure Functions runtime, never from a
 user-provided payload.
 """
 
-import functools
-import json
 import logging
-import os
-import threading
-import time
-from collections import deque
 from http import HTTPStatus
-from typing import Any, Callable
 
 import azure.functions as func
-from keeper_secrets_manager_core import SecretsManager
-from keeper_secrets_manager_core.storage import InMemoryKeyValueStorage
 from keeper_secrets_manager_core.dto.dtos import RecordCreate, RecordField
+
+from config import (
+    CREATE_SUCCESS_MESSAGE,
+    EDITABLE_RECORD_FIELD_TYPES,
+    EMPTY_CREATE_RESPONSE_MESSAGE,
+    FAILED_TO_CREATE_SECRET,
+    FAILED_TO_FETCH_SECRET,
+    FAILED_TO_LIST_FOLDERS,
+    FAILED_TO_LIST_SECRETS,
+    FAILED_TO_UPDATE_SECRET,
+    INVALID_FOLDER_UID_MESSAGE,
+    RECORD_TYPE_LOGIN,
+    SECRET_NOT_FOUND_MESSAGE,
+    SECRET_STRING_FIELDS,
+)
+from http_utils import (
+    error_response,
+    json_response,
+    parse_json_body,
+    require_string,
+    validate_string_fields,
+    validate_uid,
+)
+from keeper_service import (
+    endpoint,
+    folders_as_dicts,
+    get_ksm_client,
+    serialize_secret_record,
+    valid_folder_uids,
+)
 
 logger = logging.getLogger(__name__)
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
-JsonBody = dict[str, Any]
-
-# Per-field max lengths for editable secret fields.
-_FIELD_MAX_LENGTH: dict[str, int] = {
-    "title": 100,
-    "login": 100,
-    "password": 100,
-    "url": 500,
-    "notes": 500,
-}
-
-# Keeper API throttle: 200 req/10s per Device ID (docs.keeper.io/troubleshooting).
-# Pacing at 180/10s gives 10% buffer before Keeper returns 503.
-RATE_LIMIT_REQUESTS = 180
-RATE_LIMIT_WINDOW_SECONDS = 10
-
-# Editable string fields shared by create and update.
-_SECRET_STRING_FIELDS: tuple[str, ...] = ("title", "login", "password", "url", "notes")
-
-_rate_limit_lock = threading.Lock()
-_rate_limit_buckets: dict[str, deque[float]] = {}
-
-
-def _get_functions_key(req: func.HttpRequest) -> str:
-    return req.headers.get("x-functions-key", "")
-
-
-def _rate_limit_check(req: func.HttpRequest) -> func.HttpResponse | None:
-    """Return 429 response if the caller exceeds the rate limit."""
-    key = _get_functions_key(req)
-    now = time.monotonic()
-
-    with _rate_limit_lock:
-        bucket = _rate_limit_buckets.get(key)
-        if bucket is None:
-            bucket = deque()
-            _rate_limit_buckets[key] = bucket
-
-        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-
-        if len(bucket) >= RATE_LIMIT_REQUESTS:
-            retry_after = max(
-                1,
-                int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0]) + 0.9999),
-            )
-            payload = {
-                "error": "Rate limit exceeded",
-                "retry_after_seconds": retry_after,
-            }
-            return func.HttpResponse(
-                json.dumps(payload),
-                mimetype="application/json",
-                status_code=HTTPStatus.TOO_MANY_REQUESTS,
-                headers={"Retry-After": str(retry_after)},
-            )
-
-        bucket.append(now)
-        return None
-
-
-_KSM_CACHE_TTL = 600  # 10 min; bounds staleness after Key Vault rotation
-_ksm_client_cache: tuple[float, SecretsManager] | None = None
-_ksm_client_lock = threading.Lock()
-
-
-def get_ksm_client() -> SecretsManager:
-    """Return a cached KSM client; refreshes every 10 min for config rotation."""
-    global _ksm_client_cache
-    now = time.monotonic()
-    with _ksm_client_lock:
-        if _ksm_client_cache and (now - _ksm_client_cache[0]) < _KSM_CACHE_TTL:
-            return _ksm_client_cache[1]
-        config = (os.environ.get("KSM_CONFIG") or "").strip()
-        if not config:
-            raise ValueError(
-                "KSM_CONFIG environment variable is not set. "
-                "Ensure the Key Vault reference is configured in Azure App Settings."
-            )
-        client = SecretsManager(config=InMemoryKeyValueStorage(config))
-        _ksm_client_cache = (now, client)
-        return client
-
-
-def _folders_as_dicts(client: SecretsManager) -> list[dict[str, Any]]:
-    """Return folder list as dicts."""
-    folders = client.get_folders()
-    results: list[dict[str, Any]] = []
-    for f in folders:
-        uid = getattr(f, "folder_uid", None) or getattr(f, "uid", "")
-        name = getattr(f, "name", "")
-        parent_uid = getattr(f, "parent_uid", "")
-        results.append({"uid": uid, "name": name, "parent_uid": parent_uid})
-    return results
-
-
-def _valid_folder_uids(client: SecretsManager) -> set[str]:
-    """Return the set of accessible folder UIDs."""
-    return {
-        f["uid"]
-        for f in _folders_as_dicts(client)
-        if f.get("uid")
-    }
-
-
-def _serialize_secret_record(record: Any) -> dict[str, Any]:
-    """Build a flat response payload from any record type.
-
-    Iterates ALL fields from the SDK record and flattens them as top-level
-    keys so login, SSH, BankCard, and every other record type are returned
-    with their full field data.
-    """
-    data: dict[str, Any] = getattr(record, "dict", {}) or {}
-    raw_fields: list[dict[str, Any]] = data.get("fields", [])
-    custom_fields: list[dict[str, Any]] = data.get("custom", [])
-
-    result: dict[str, Any] = {
-        "uid": record.uid,
-        "title": record.title,
-        "type": record.type,
-        "notes": data.get("notes", ""),
-        "folder_uid": getattr(record, "folder_uid", ""),
-        "is_editable": getattr(record, "is_editable", False),
-    }
-
-    for f in raw_fields:
-        field_type = f.get("type", "")
-        values = f.get("value", [])
-        if not field_type:
-            continue
-        result[field_type] = values[0] if len(values) == 1 else values
-
-    result["custom"] = [
-        {"type": c.get("type", ""), "label": c.get("label", ""), "value": c.get("value", [])}
-        for c in custom_fields
-    ]
-
-    return result
-
-
-def _json_response(
-    body: dict | list, status_code: int = HTTPStatus.OK
-) -> func.HttpResponse:
-    return func.HttpResponse(
-        json.dumps(body),
-        mimetype="application/json",
-        status_code=status_code,
-    )
-
-
-def _error_response(
-    message: str,
-    status_code: int = HTTPStatus.INTERNAL_SERVER_ERROR,
-    **extra: Any,
-) -> func.HttpResponse:
-    payload = {"error": message, **extra}
-    return _json_response(payload, status_code)
-
-
-def _parse_json_body(
-    req: func.HttpRequest,
-) -> tuple[JsonBody | None, func.HttpResponse | None]:
-    """Parse and validate a JSON request body with Content-Type check."""
-    content_type = req.headers.get("Content-Type", "").lower()
-    if "application/json" not in content_type:
-        return None, _error_response(
-            "Content-Type must be application/json",
-            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-        )
-    try:
-        body = req.get_json()
-    except (ValueError, json.JSONDecodeError):
-        return None, _error_response(
-            "Invalid JSON in request body", HTTPStatus.BAD_REQUEST
-        )
-    if not isinstance(body, dict):
-        return None, _error_response(
-            "Request body must be a JSON object", HTTPStatus.BAD_REQUEST
-        )
-    return body, None
-
-
-def _validate_uid(uid_value: str | None) -> tuple[str | None, func.HttpResponse | None]:
-    """Validate that a UID path parameter is present and non-empty."""
-    if uid_value is None or not str(uid_value).strip():
-        return None, _error_response("uid is required", HTTPStatus.BAD_REQUEST)
-    return str(uid_value).strip(), None
-
-
-def _require_string(
-    body: JsonBody, name: str
-) -> tuple[str | None, func.HttpResponse | None]:
-    """Validate that `body[name]` is a present, non-empty string. Returns the stripped value."""
-    raw = body.get(name)
-    if raw is None:
-        return None, _error_response(f"{name} is required", HTTPStatus.BAD_REQUEST)
-    if not isinstance(raw, str):
-        return None, _error_response(
-            f"{name} must be a string", HTTPStatus.BAD_REQUEST
-        )
-    if not raw.strip():
-        return None, _error_response(
-            f"{name} must not be blank (whitespace-only values are not allowed)",
-            HTTPStatus.BAD_REQUEST,
-        )
-    return raw.strip(), None
-
-
-def _validate_string_fields(fields: JsonBody) -> func.HttpResponse | None:
-    """Return a 400 error response if any field is non-string or exceeds its length limit."""
-    for name, value in fields.items():
-        if value is None:
-            continue
-        if not isinstance(value, str):
-            return _error_response(
-                f"{name} must be a string", HTTPStatus.BAD_REQUEST
-            )
-        limit = _FIELD_MAX_LENGTH.get(name, 500)
-        if len(value) > limit:
-            return _error_response(
-                f"{name} exceeds {limit} characters", HTTPStatus.BAD_REQUEST
-            )
-    return None
-
-
-def _endpoint(route_name: str, failure_message: str) -> Callable:
-    """Combined decorator: enforces rate limit, then catches KSM errors.
-
-    `ValueError` is reserved for KSM configuration problems (e.g. missing
-    KSM_CONFIG); everything else is treated as an unexpected backend failure
-    and returns a generic 500 so secret values are never echoed back to the
-    caller.
-    """
-    def decorator(
-        fn: Callable[..., func.HttpResponse],
-    ) -> Callable[..., func.HttpResponse]:
-        @functools.wraps(fn)
-        def wrapper(req: func.HttpRequest, *args: Any, **kwargs: Any) -> func.HttpResponse:
-            rl = _rate_limit_check(req)
-            if rl is not None:
-                return rl
-            try:
-                return fn(req, *args, **kwargs)
-            except ValueError:
-                logger.exception("KSM configuration error in %s.", route_name)
-                return _error_response("Configuration error")
-            except Exception:
-                logger.exception("%s failed.", route_name)
-                return _error_response(failure_message)
-        return wrapper
-    return decorator
-
 
 # --- HEALTH CHECK ---
 @app.route(route="health", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 def health(req: func.HttpRequest) -> func.HttpResponse:
-    return _json_response({"status": "ok"})
+    return json_response({"status": "ok"})
 
 
 # --- 1. LIST ALL SECRETS ---
 @app.route(route="secrets", methods=["GET"])
-@_endpoint("list_secrets", "Failed to list secrets")
+@endpoint("list_secrets", FAILED_TO_LIST_SECRETS, log=logger)
 def list_secrets(req: func.HttpRequest) -> func.HttpResponse:
     logger.info("Fetching all secrets.")
     client = get_ksm_client()
@@ -304,14 +72,14 @@ def list_secrets(req: func.HttpRequest) -> func.HttpResponse:
         }
         for r in records
     ]
-    return _json_response(results)
+    return json_response(results)
 
 
 # --- 2. GET SECRET DETAILS ---
 @app.route(route="secrets/{uid}", methods=["GET"])
-@_endpoint("get_secret", "Failed to fetch secret")
+@endpoint("get_secret", FAILED_TO_FETCH_SECRET, log=logger)
 def get_secret(req: func.HttpRequest) -> func.HttpResponse:
-    uid, err = _validate_uid(req.route_params.get("uid"))
+    uid, err = validate_uid(req.route_params.get("uid"))
     if err:
         return err
     logger.info("Fetching secret %s", uid)
@@ -319,49 +87,49 @@ def get_secret(req: func.HttpRequest) -> func.HttpResponse:
     records = client.get_secrets([uid])
 
     if not records:
-        return _error_response("Secret not found", HTTPStatus.NOT_FOUND, uid=uid)
+        return error_response(SECRET_NOT_FOUND_MESSAGE, HTTPStatus.NOT_FOUND, uid=uid)
 
-    return _json_response(_serialize_secret_record(records[0]))
+    return json_response(serialize_secret_record(records[0]))
 
 
 # --- 3. LIST ALL FOLDERS ---
 @app.route(route="folders", methods=["GET"])
-@_endpoint("list_folders", "Failed to list folders")
+@endpoint("list_folders", FAILED_TO_LIST_FOLDERS, log=logger)
 def list_folders(req: func.HttpRequest) -> func.HttpResponse:
     logger.info("Fetching all folders.")
     client = get_ksm_client()
-    results = _folders_as_dicts(client)
+    results = folders_as_dicts(client)
     logger.info("Retrieved %d folder(s).", len(results))
-    return _json_response(results)
+    return json_response(results)
 
 
 # --- 4. CREATE SECRET ---
 @app.route(route="secrets", methods=["POST"])
-@_endpoint("create_secret", "Failed to create secret")
+@endpoint("create_secret", FAILED_TO_CREATE_SECRET, log=logger)
 def create_secret(req: func.HttpRequest) -> func.HttpResponse:
-    body, err = _parse_json_body(req)
+    body, err = parse_json_body(req)
     if err:
         return err
 
-    folder_uid, err = _require_string(body, "folder_uid")
+    folder_uid, err = require_string(body, "folder_uid")
     if err:
         return err
 
     client = get_ksm_client()
-    allowed = _valid_folder_uids(client)
+    allowed = valid_folder_uids(client)
     if folder_uid not in allowed:
-        return _error_response(
-            "folder_uid is not an accessible folder for this application",
+        return error_response(
+            INVALID_FOLDER_UID_MESSAGE,
             HTTPStatus.BAD_REQUEST,
             folder_uid=folder_uid,
         )
 
-    title, err = _require_string(body, "title")
+    title, err = require_string(body, "title")
     if err:
         return err
 
-    field_err = _validate_string_fields({
-        name: body[name] for name in _SECRET_STRING_FIELDS if name in body
+    field_err = validate_string_fields({
+        name: body[name] for name in SECRET_STRING_FIELDS if name in body
     })
     if field_err:
         return field_err
@@ -371,7 +139,7 @@ def create_secret(req: func.HttpRequest) -> func.HttpResponse:
     url = body.get("url", "")
     notes = body.get("notes", "")
 
-    record = RecordCreate(record_type="login", title=title)
+    record = RecordCreate(record_type=RECORD_TYPE_LOGIN, title=title)
     record.notes = notes
     record.folder_uid = folder_uid
     record.fields = [
@@ -387,11 +155,11 @@ def create_secret(req: func.HttpRequest) -> func.HttpResponse:
             "create_secret returned empty uid for title=%r folder_uid=%s",
             title, folder_uid,
         )
-        return _error_response("Secret creation did not return a UID")
+        return error_response(EMPTY_CREATE_RESPONSE_MESSAGE)
 
-    return _json_response(
+    return json_response(
         {
-            "message": "Secret created successfully",
+            "message": CREATE_SUCCESS_MESSAGE,
             "title": title,
             "folder_uid": folder_uid,
             "response": str(response),
@@ -402,23 +170,23 @@ def create_secret(req: func.HttpRequest) -> func.HttpResponse:
 
 # --- 5. UPDATE SECRET ---
 @app.route(route="secrets/{uid}", methods=["PUT"])
-@_endpoint("update_secret", "Failed to update secret")
+@endpoint("update_secret", FAILED_TO_UPDATE_SECRET, log=logger)
 def update_secret(req: func.HttpRequest) -> func.HttpResponse:
-    uid, err = _validate_uid(req.route_params.get("uid"))
+    uid, err = validate_uid(req.route_params.get("uid"))
     if err:
         return err
-    body, err = _parse_json_body(req)
+    body, err = parse_json_body(req)
     if err:
         return err
-    known = {k: body[k] for k in _SECRET_STRING_FIELDS if k in body}
+    known = {k: body[k] for k in SECRET_STRING_FIELDS if k in body}
     if not known:
-        return _error_response(
+        return error_response(
             "Request body must include at least one of: "
-            + ", ".join(_SECRET_STRING_FIELDS),
+            + ", ".join(SECRET_STRING_FIELDS),
             HTTPStatus.BAD_REQUEST,
         )
 
-    field_err = _validate_string_fields(known)
+    field_err = validate_string_fields(known)
     if field_err:
         return field_err
 
@@ -426,7 +194,7 @@ def update_secret(req: func.HttpRequest) -> func.HttpResponse:
 
     records = client.get_secrets([uid])
     if not records:
-        return _error_response("Secret not found", HTTPStatus.NOT_FOUND, uid=uid)
+        return error_response(SECRET_NOT_FOUND_MESSAGE, HTTPStatus.NOT_FOUND, uid=uid)
 
     record = records[0]
 
@@ -435,7 +203,7 @@ def update_secret(req: func.HttpRequest) -> func.HttpResponse:
     if "notes" in body:
         record.dict["notes"] = body["notes"]
 
-    for field_type in ("login", "password", "url"):
+    for field_type in EDITABLE_RECORD_FIELD_TYPES:
         if field_type in body:
             record.field(field_type, value=body[field_type])
 
@@ -445,4 +213,4 @@ def update_secret(req: func.HttpRequest) -> func.HttpResponse:
     client.save(record)
     logger.info("Secret %s updated.", uid)
 
-    return _json_response({"message": f"Secret {uid} updated successfully"})
+    return json_response({"message": f"Secret {uid} updated successfully"})
