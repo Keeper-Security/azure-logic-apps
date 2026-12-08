@@ -215,6 +215,7 @@ def summarize_secret_record(record: Any) -> dict[str, Any]:
     return {
         "uid": record.uid,
         "title": record.title,
+        "display_name": f"{(record.title or '').strip()} [{FOLDER_TAGS[folder_type]}]",
         "type": record.type,
         "folder_uid": getattr(record, "folder_uid", "") or "",
         "folder_type": folder_type,
