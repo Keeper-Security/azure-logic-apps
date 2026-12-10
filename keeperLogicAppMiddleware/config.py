@@ -9,7 +9,6 @@ ENV_KSM_CONFIG = "KSM_CONFIG"
 
 JSON_MIME_TYPE = "application/json"
 CONTENT_TYPE_HEADER = "Content-Type"
-FUNCTIONS_KEY_HEADER = "x-functions-key"
 
 FIELD_MAX_LENGTH: dict[str, int] = {
     "title": 100,
@@ -23,7 +22,6 @@ DEFAULT_FIELD_MAX_LENGTH = 500
 # Keeper throttles at 200 requests per 10 s per device; stay 10% below that.
 RATE_LIMIT_REQUESTS = 180
 RATE_LIMIT_WINDOW_SECONDS = 10
-RATE_LIMIT_MAX_BUCKETS = 1024
 
 # Bounds how long a rotated Key Vault secret can go unnoticed.
 KSM_CACHE_TTL_SECONDS = 600

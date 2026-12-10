@@ -1,6 +1,5 @@
 """HTTP response, request parsing, and validation helpers."""
 
-import hashlib
 import json
 from http import HTTPStatus
 from typing import Any
@@ -12,18 +11,11 @@ from config import (
     CONTENT_TYPE_HEADER,
     DEFAULT_FIELD_MAX_LENGTH,
     FIELD_MAX_LENGTH,
-    FUNCTIONS_KEY_HEADER,
     INVALID_JSON_ERROR_MESSAGE,
     JSON_MIME_TYPE,
     JSON_OBJECT_ERROR_MESSAGE,
     JsonBody,
 )
-
-
-def caller_id(req: func.HttpRequest) -> str:
-    """Stable identifier for the caller that never keeps the raw function key."""
-    key = req.headers.get(FUNCTIONS_KEY_HEADER) or req.params.get("code", "")
-    return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def json_response(

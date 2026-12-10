@@ -244,7 +244,7 @@ All endpoints require the `x-functions-key` header for authentication. The custo
 
 ### Rate Limiting
 
-Best-effort rate limiting is enforced per `x-functions-key`: **180 requests per 10-second window** per worker (in-memory, resets on cold start). This sits below Keeper's upstream API throttle of 200 req/10s per Device ID ([docs](https://docs.keeper.io/keeperpam/secrets-manager/troubleshooting)). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
+Best-effort rate limiting is enforced per Function App instance, because Keeper throttles per device and each deployment uses a single device: all callers share **180 requests per 10-second window** (in-memory, resets on cold start, and each scaled-out instance counts separately). This sits below Keeper's upstream API throttle of 200 req/10s per Device ID ([docs](https://docs.keeper.io/keeperpam/secrets-manager/troubleshooting)). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
 
 ### Health Check
 

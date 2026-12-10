@@ -28,7 +28,6 @@ from config import (
     KEEPER_READ_TIMEOUT_SECONDS,
     KSM_CACHE_TTL_SECONDS,
     RATE_LIMIT_ERROR_MESSAGE,
-    RATE_LIMIT_MAX_BUCKETS,
     RATE_LIMIT_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
     THROTTLE_RETRY_AFTER_SECONDS,
@@ -38,12 +37,12 @@ from config import (
     ConfigurationError,
     get_ksm_config,
 )
-from http_utils import caller_id, error_response
+from http_utils import error_response
 
 logger = logging.getLogger(__name__)
 
 _rate_limit_lock = threading.Lock()
-_rate_limit_buckets: dict[str, deque[float]] = {}
+_rate_limit_window: deque[float] = deque()
 
 _ksm_client_cache: tuple[float, SecretsManager] | None = None
 _ksm_client_lock = threading.Lock()
@@ -84,23 +83,21 @@ class _TimeoutSecretsManager(SecretsManager):
         return SecretsManager._throttle_delay(attempt, retry_after)
 
 
-def rate_limit_check(req: func.HttpRequest) -> func.HttpResponse | None:
-    """Return a 429 response when the caller exceeds the per-instance rate limit."""
-    key = caller_id(req)
+def rate_limit_check() -> func.HttpResponse | None:
+    """Return a 429 response when this instance exceeds the per-device Keeper request budget.
+
+    Keeper throttles per device and each deployment uses one device, so a single
+    bucket covers every caller regardless of which Function key they use.
+    """
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
 
     with _rate_limit_lock:
-        if len(_rate_limit_buckets) > RATE_LIMIT_MAX_BUCKETS:
-            for stale in [k for k, b in _rate_limit_buckets.items() if not b or b[-1] <= cutoff]:
-                del _rate_limit_buckets[stale]
+        while _rate_limit_window and _rate_limit_window[0] <= cutoff:
+            _rate_limit_window.popleft()
 
-        bucket = _rate_limit_buckets.setdefault(key, deque())
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-
-        if len(bucket) >= RATE_LIMIT_REQUESTS:
-            retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0]) + 0.9999))
+        if len(_rate_limit_window) >= RATE_LIMIT_REQUESTS:
+            retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - _rate_limit_window[0]) + 0.9999))
             return error_response(
                 RATE_LIMIT_ERROR_MESSAGE,
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -108,7 +105,7 @@ def rate_limit_check(req: func.HttpRequest) -> func.HttpResponse | None:
                 retry_after_seconds=retry_after,
             )
 
-        bucket.append(now)
+        _rate_limit_window.append(now)
         return None
 
 
@@ -292,7 +289,7 @@ def endpoint(
     def decorator(fn: Callable[..., func.HttpResponse]) -> Callable[..., func.HttpResponse]:
         @functools.wraps(fn)
         def wrapper(req: func.HttpRequest, *args: Any, **kwargs: Any) -> func.HttpResponse:
-            limited = rate_limit_check(req)
+            limited = rate_limit_check()
             if limited is not None:
                 return limited
             try:
