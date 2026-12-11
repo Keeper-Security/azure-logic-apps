@@ -1,5 +1,7 @@
 # Azure Logic Apps Connector -- Function Middleware
 
+**Repository:** [github.com/Keeper-Security/azure-logic-apps](https://github.com/Keeper-Security/azure-logic-apps)
+
 An Azure Function App that acts as middleware between **Azure Logic Apps / Power Automate** and the **Keeper Secrets Manager (KSM)** SDK. Deploy it to your Azure subscription with a single click, then create a connection using the certified **Keeper Secrets Manager** connector available in the Microsoft Power Platform / Azure Logic Apps connector gallery.
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FKeeper-Security%2Fazure-logic-apps%2Fmain%2Fazuredeploy.json)
@@ -242,7 +244,7 @@ All endpoints require the `x-functions-key` header for authentication. The custo
 
 ### Rate Limiting
 
-Best-effort rate limiting is enforced per `x-functions-key`: **180 requests per 10-second window** per worker (in-memory, resets on cold start). This sits below Keeper's upstream API throttle of 200 req/10s per Device ID ([docs](https://docs.keeper.io/keeperpam/secrets-manager/troubleshooting)). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
+Best-effort rate limiting is enforced per Function App instance, because Keeper throttles per device and each deployment uses a single device: all callers share **180 requests per 10-second window** (in-memory, resets on cold start, and each scaled-out instance counts separately). This sits below Keeper's upstream API throttle of 200 req/10s per Device ID ([docs](https://docs.keeper.io/keeperpam/secrets-manager/troubleshooting)). When exceeded, returns **429 Too Many Requests** with a `Retry-After` header.
 
 ### Health Check
 
@@ -333,17 +335,52 @@ Supports updating: `title`, `login`, `password`, `url`, and `notes` fields.
 GET /api/folders
 ```
 
-Returns all shared folders accessible to the KSM application:
+Returns all folders accessible to the KSM application: classic shared folders (with subfolders) and Nested Shared Folders (NSF):
 
 ```json
 [
   {
     "uid": "xxxxxxxxxxxx",
     "name": "Production Credentials",
-    "parent_uid": ""
+    "parent_uid": "",
+    "folder_type": "classic",
+    "is_nsf": false
+  },
+  {
+    "uid": "yyyyyyyyyyyy",
+    "name": "Platform Team",
+    "parent_uid": "",
+    "folder_type": "nsf",
+    "is_nsf": true
   }
 ]
 ```
+
+### Classic vs Nested Shared Folders (NSF)
+
+The middleware supports both folder models with the same KSM application config (requires `keeper-secrets-manager-core` 18.0.0+, Python 3.10+):
+
+- `GET /api/folders`, `GET /api/secrets` and `GET /api/secrets/{uid}` report `folder_type` (`classic` or `nsf`) and `is_nsf`.
+- `POST /api/secrets` accepts a classic shared folder, a classic shared subfolder, or an NSF folder as `folder_uid`. The response includes the `folder_type` used.
+- `PUT /api/secrets/{uid}` works the same for classic and NSF records.
+- Limitations (SDK): NSF folders are listed only when they contain at least one record, and are returned flat (`parent_uid` is always empty). Creating, renaming or deleting folders is not supported; do that in the Keeper Vault.
+
+### Error Responses
+
+Errors are JSON: `{"error": "<message>"}`, plus `folder_uid`, `uid` or `retry_after_seconds` where relevant.
+
+| Status | Meaning |
+|---|---|
+| 400 | Invalid input: missing or blank field, value too long, or a `folder_uid` the application cannot access |
+| 403 | On create or update: the application has read-only access to the folder or secret. On reads: Keeper denied access for the application (for example revoked or locked) |
+| 404 | Secret not found |
+| 415 | `Content-Type` is not `application/json` |
+| 429 | Middleware rate limit exceeded (see `Retry-After`) |
+| 502 / 504 | Keeper could not be reached / did not respond within 30 seconds |
+| 503 | Keeper is still throttling after one automatic retry (see `Retry-After`) |
+| 500 | Configuration or unexpected error |
+
+Folder pickers show each folder's kind in brackets, for example `Finance [Classic]` and `Platform Team [NSF]`.
 
 ---
 
@@ -358,7 +395,8 @@ Returns all shared folders accessible to the KSM application:
 ### Setup
 
 ```bash
-cd keeperLogicAppMiddleware
+git clone https://github.com/Keeper-Security/azure-logic-apps.git
+cd azure-logic-apps/keeperLogicAppMiddleware
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt

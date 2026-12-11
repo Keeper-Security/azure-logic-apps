@@ -7,6 +7,24 @@ dist/
 build/
 *.egg
 
+# Test and tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local-only work, not part of the deployable repo
+.claude/
+docs/
+certified-connector/
+custom-connector/
+
+# Developer-only files inside the deployed folder
+keeperLogicAppMiddleware/tests/
+keeperLogicAppMiddleware/requirements-dev.txt
+keeperLogicAppMiddleware/.funcignore
+
 # Virtual environments
 .venv/
 venv/
